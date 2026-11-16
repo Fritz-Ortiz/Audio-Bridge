@@ -3,5 +3,6 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Sprint1-Enumerator/Sprint1-Enumerator.vcxproj" />
+  <Project Path="Sprint1-Enumerator/Sprint1-Enumerator.vcxproj" Id="f8e95976-00b9-4f95-bd68-e0575945ddda" />
+  <Project Path="Sprint2-Capture/Sprint2-Capture.vcxproj" Id="d3d68507-8684-4fd9-9a3b-c36c83c3375a" />
 </Solution>
