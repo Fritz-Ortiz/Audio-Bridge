@@ -30,7 +30,7 @@ int main()
         CLSCTX_ALL, IID_IMMDeviceEnumerator,
         (void**)&pEnumerator);
 
-    // *** PASTE THE NEW Task 2 CODE RIGHT HERE ***
+    
     hr = pEnumerator->GetDefaultAudioEndpoint(
         eRender, eConsole, &pDevice);
     if (FAILED(hr)) {
