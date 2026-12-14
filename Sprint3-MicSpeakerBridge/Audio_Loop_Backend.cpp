@@ -8,16 +8,18 @@
 #include <string>
 #include <algorithm>
 #include <conio.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr; //clears memory in case of crash
 
 
 
-IMMDevice* FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::wstring& targetName) {
+ComPtr <IMMDevice> FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::wstring& targetName) {
 
 
-    IMMDeviceCollection* pEndpoints = nullptr;
+    ComPtr <IMMDeviceCollection> pEndpoints;
     UINT Devices = 0;
-    IMMDevice* CandidateDevice = nullptr;
-    IPropertyStore* pProps = nullptr;
+    ComPtr <IMMDevice> CandidateDevice;
+    ComPtr <IPropertyStore> pProps;
     PROPVARIANT propValue;
 
     HRESULT hr = pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pEndpoints);
@@ -31,7 +33,6 @@ IMMDevice* FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::w
     hr = pEndpoints->GetCount(&Devices);
     if (FAILED(hr)) {
         std::cout << "Endpoint Count retrieval Failed!\n";
-        pEndpoints->Release();
         return nullptr;
     }
     std::cout << "Endpoint Count retrieved\n";
@@ -50,18 +51,13 @@ IMMDevice* FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::w
             if (deviceName.find(targetName) != std::wstring::npos) {
                 // MATCH FOUND: Clean up everything EXCEPT the correct device, then return it
                 PropVariantClear(&propValue);
-                pProps->Release();
-                pEndpoints->Release();
                 return CandidateDevice;
             }
         }
 
         // NO MATCH: Clean up everything including this device, then move to the next loop cycle
         PropVariantClear(&propValue);
-        pProps->Release();
-        CandidateDevice->Release();
     }
-    pEndpoints->Release();
     return nullptr;
 }
 
@@ -75,27 +71,29 @@ IMMDevice* FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::w
 int main()
 {
 
-    IMMDeviceEnumerator* pEnumerator = nullptr;
-    IMMDevice* DeviceA_Capture = nullptr;
-    IAudioClient* DeviceA_AudioClient = nullptr;
-    WAVEFORMATEX* Audio_Format = nullptr;
-    IAudioCaptureClient* pCaptureClient = nullptr;
-
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
         std::cout << "COM Initialization failed!\n";
         return -1;
     }
     std::cout << "COM Initialized!\n";
+    {
+    ComPtr <IMMDeviceEnumerator> pEnumerator;
+    ComPtr <IMMDevice> DeviceA_Capture;
+    ComPtr <IAudioClient> DeviceA_AudioClient;
+    WAVEFORMATEX* Audio_Format = nullptr;
+    ComPtr <IAudioCaptureClient> pCaptureClient;
 
     const CLSID CLSID_MMDeviceEnumerator = __uuidof(MMDeviceEnumerator);
-    const IID IID_IMMDeviceEnumerator = __uuidof(IMMDeviceEnumerator);
 
     hr = CoCreateInstance(
         CLSID_MMDeviceEnumerator, NULL,
-        CLSCTX_ALL, IID_IMMDeviceEnumerator,
-        (void**)&pEnumerator);
-
+        CLSCTX_ALL,
+        IID_PPV_ARGS(&pEnumerator));
+    if (FAILED(hr)) {
+        std::cout << "Failed to Create Instance!\n";
+        return -1;
+    }
 
     hr = pEnumerator->GetDefaultAudioEndpoint(
         eRender, eConsole, &DeviceA_Capture);
@@ -103,7 +101,7 @@ int main()
         std::cout << "Failed to get default device!\n";
         return -1;
     }
-    hr = DeviceA_Capture->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&DeviceA_AudioClient);
+    hr = DeviceA_Capture->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, &DeviceA_AudioClient);
     if (FAILED(hr)) {
         std::cout << "Failed to activate audio client!\n";
         return -1;
@@ -118,7 +116,7 @@ int main()
         std::cout << "Audio Loopback Initialization Failed!\n";
         return -1;
     }
-    hr = DeviceA_AudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&pCaptureClient);
+    hr = DeviceA_AudioClient->GetService(IID_PPV_ARGS(&pCaptureClient));
     if (FAILED(hr)) {
         std::cout << "Audio Capture Service Aquisition Failed!\n";
         return -1;
@@ -127,7 +125,7 @@ int main()
 
     //Virtual Mic Aquision
 
-    IMMDevice* pRenderDevice = FindRenderDeviceByName(pEnumerator, L"Audio-Bridge");
+    ComPtr<IMMDevice> pRenderDevice = FindRenderDeviceByName(pEnumerator.Get(), L"Audio-Bridge");
     if (pRenderDevice == nullptr) {
         std::cout << "Could not find virtual cable device!\n";
         return -1;
@@ -136,11 +134,11 @@ int main()
 
     //Mic Audio Client Startup
 
-    IAudioClient* DeviceB_AudioClient = nullptr;
-    IAudioRenderClient* DeviceB_RenderClient = nullptr;
+    ComPtr <IAudioClient> DeviceB_AudioClient;
+    ComPtr <IAudioRenderClient> DeviceB_RenderClient;
     UINT32 renderBufferFrameCount = 0;
 
-    HRESULT DVB = pRenderDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&DeviceB_AudioClient);
+    HRESULT DVB = pRenderDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, &DeviceB_AudioClient);
     if (FAILED(DVB)) {
         std::cout << "Failed to activate audio client!\n";
         return -1;
@@ -150,7 +148,7 @@ int main()
         std::cout << "Audio Render Initialization Failed!\n";
         return -1;
     }
-    DVB = DeviceB_AudioClient->GetService(__uuidof(IAudioRenderClient), (void**)&DeviceB_RenderClient);
+    DVB = DeviceB_AudioClient->GetService(IID_PPV_ARGS(&DeviceB_RenderClient));
     if (FAILED(DVB)) {
         std::cout << "Audio Render Service Aquisition Failed!\n";
         return -1;
@@ -198,10 +196,12 @@ int main()
     BYTE* pRenderData = nullptr;
     UINT32 numFramesFree = 0;
 
+    std::cout << "Bridge running. Press any key to stop...\n";
+
     while (!_kbhit()) {
 
         Sleep(1);
-        
+
 
         hr = pCaptureClient->GetNextPacketSize(&packetLength);
 
@@ -214,7 +214,7 @@ int main()
             DVB = DeviceB_AudioClient->GetCurrentPadding(&numFramesPadding);
             numFramesFree = renderBufferFrameCount - numFramesPadding;
 
-            
+
 
             if (SUCCEEDED(DVB) && numFramesAvailable > 0 && numFramesAvailable <= numFramesFree) {
                 DVB = DeviceB_RenderClient->GetBuffer(numFramesAvailable, &pRenderData);
@@ -229,7 +229,7 @@ int main()
                     }
                 }
             }
-        }
+
 
 
             // Release the buffer back to Windows
@@ -238,7 +238,7 @@ int main()
             // Check if there is MORE audio waiting in the queue before we go back to Sleep
             hr = pCaptureClient->GetNextPacketSize(&packetLength);
         }
-
+    }
     
 
     
@@ -247,13 +247,7 @@ int main()
     DVB= DeviceB_AudioClient->Stop();
 
 
-    pCaptureClient->Release();
-    DeviceA_AudioClient->Release();
-    DeviceA_Capture->Release();
-    DeviceB_RenderClient->Release();
-    DeviceB_AudioClient->Release();
-    pRenderDevice->Release();
-    pEnumerator->Release();
     CoTaskMemFree(Audio_Format);
+    }
     CoUninitialize();
 }
