@@ -15,7 +15,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="Sprint3-MicSpeakerBridge.cpp">
+    <ClCompile Include="Audio_Loop_Backend.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
