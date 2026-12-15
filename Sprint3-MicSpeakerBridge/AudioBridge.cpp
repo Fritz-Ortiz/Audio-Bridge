@@ -8,6 +8,33 @@
 
 using Microsoft::WRL::ComPtr;
 
+class DeviceChangeListener : public IMMNotificationClient {// Listens for default audio device changes and sets a flag when it happens
+public:
+    std::atomic<bool> defaultDeviceChanged{ false };
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, VOID** ppvInterface) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppvInterface = static_cast<IMMNotificationClient*>(this);
+            return S_OK;
+        }
+        *ppvInterface = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole) {
+            defaultDeviceChanged = true;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
 AudioBridge::~AudioBridge() {
 	Stop();
 }
@@ -62,8 +89,13 @@ ComPtr <IMMDevice> AudioBridge::FindRenderDeviceByName(IMMDeviceEnumerator* pEnu
 
     for (UINT i = 0; i < Devices; i++) {
         hr = pEndpoints->Item(i, &CandidateDevice);
+        if (FAILED(hr)) { continue; }
+
         hr = CandidateDevice->OpenPropertyStore(STGM_READ, &pProps);
+        if (FAILED(hr)) { continue; }
+
         PropVariantInit(&propValue);
+
         hr = pProps->GetValue(PKEY_Device_FriendlyName, &propValue);
 
         if (SUCCEEDED(hr) && propValue.pwszVal != nullptr) {
@@ -96,7 +128,19 @@ void AudioBridge::AudioLoop() { //Guarantees CoUninitialize() and m_isRunning = 
         std::cout << "Warning: Could not set Pro Audio priority.\n";
     }
 
-    RunSession(); // All ComPtrs are created and destroyed cleanly inside here!
+    // All ComPtrs are created and destroyed cleanly inside here!
+    while (m_isRunning) {
+        RunSession();
+
+        // If RunSession() returned while m_isRunning is still true,
+        // a device disconnected or setup failed—pause briefly and retry.
+        if (m_isRunning) {
+            std::cout << "Stream interrupted. Reconnecting in 1 second...\n";
+            for (int i = 0; i < 10 && m_isRunning; ++i) {
+                Sleep(100);
+            }
+        }
+    }
     if (hTask != nullptr) {
         AvRevertMmThreadCharacteristics(hTask);
     }
@@ -225,6 +269,8 @@ void AudioBridge::RunSession() {
         return;
     }
 
+    DeviceChangeListener deviceListener;
+    pEnumerator->RegisterEndpointNotificationCallback(&deviceListener);
 
     HANDLE hTimer = CreateWaitableTimerExW(
         nullptr,                               // Default security
@@ -249,9 +295,10 @@ void AudioBridge::RunSession() {
     UINT32 numFramesPadding = 0;
     BYTE* pRenderData = nullptr;
     UINT32 numFramesFree = 0;
+    bool streamLost = false;
 
+    while (m_isRunning && !deviceListener.defaultDeviceChanged) {
 
-    while (m_isRunning) {
 
         if (hTimer != nullptr) {
             SetWaitableTimer(hTimer, &waitTime, 0, nullptr, nullptr, FALSE);
@@ -264,15 +311,41 @@ void AudioBridge::RunSession() {
 
         hr = pCaptureClient->GetNextPacketSize(&packetLength);
 
-        while (packetLength != 0) {
-            // 1. Grab incoming capture buffer
-            hr = pCaptureClient->GetBuffer(&pData, &numFramesAvailable, &flags, NULL, NULL);
-            if (FAILED(hr)) { break; }
+        if (FAILED(hr)) {
+            streamLost = true;
+            break; // Exits the outer while (m_isRunning) loop cleanly
+        }
 
+        while (packetLength != 0) {
+            // Grabs incoming capture buffer
+            hr = pCaptureClient->GetBuffer(&pData, &numFramesAvailable, &flags, NULL, NULL);
+
+            if (FAILED(hr)) {
+                streamLost = true;
+                break;
+            }
             // Gets Outgoing Buffer
             DVB = DeviceB_AudioClient->GetCurrentPadding(&numFramesPadding);
+
+            if (FAILED(DVB)) {
+                pCaptureClient->ReleaseBuffer(numFramesAvailable);
+                streamLost = true;
+                break;
+            }
+
             numFramesFree = renderBufferFrameCount - numFramesPadding;
 
+            // If Device B ran completely dry during a silence gap, re-prime a ~33ms cushion first
+            if (SUCCEEDED(DVB) && numFramesPadding == 0) {
+                UINT32 cushionFrames = renderBufferFrameCount / 3;
+                if (numFramesFree >= cushionFrames + numFramesAvailable) {
+                    BYTE* pCushionData = nullptr;
+                    if (SUCCEEDED(DeviceB_RenderClient->GetBuffer(cushionFrames, &pCushionData))) {
+                        DeviceB_RenderClient->ReleaseBuffer(cushionFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+                        numFramesFree -= cushionFrames;
+                    }
+                }
+            }
 
 
             if (SUCCEEDED(DVB) && numFramesAvailable > 0 && numFramesAvailable <= numFramesFree) {
@@ -296,12 +369,21 @@ void AudioBridge::RunSession() {
 
             // Check if there is MORE audio waiting in the queue before we go back to Sleep
             hr = pCaptureClient->GetNextPacketSize(&packetLength);
+
+            if (FAILED(hr)) {
+                streamLost = true;
+                break;
+            }
+        }
+        if (streamLost) {
+            break;
         }
     }
 
     if (hTimer != nullptr) {
         CloseHandle(hTimer);
     }
+    pEnumerator->UnregisterEndpointNotificationCallback(&deviceListener);
 
     // Stops the engine
     hr = DeviceA_AudioClient->Stop();
