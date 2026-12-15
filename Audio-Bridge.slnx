@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Sprint3-MicSpeakerBridge/Sprint3-MicSpeakerBridge.vcxproj" Id="5feee0a1-0178-423b-94fe-2a1c2caef7ec" />
+  <Project Path="Audio_Loop_Backend/Audio_Loop_Backend.vcxproj" Id="5feee0a1-0178-423b-94fe-2a1c2caef7ec" />
 </Solution>
