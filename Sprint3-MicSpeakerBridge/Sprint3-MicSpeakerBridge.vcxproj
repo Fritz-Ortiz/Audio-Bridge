@@ -140,7 +140,11 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AudioBridge.cpp" />
     <ClCompile Include="Audio_Loop_Backend.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="AudioBridge.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
