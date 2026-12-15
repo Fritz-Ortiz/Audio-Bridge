@@ -3,6 +3,8 @@
 #include <Audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <algorithm>
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -88,8 +90,16 @@ void AudioBridge::AudioLoop() { //Guarantees CoUninitialize() and m_isRunning = 
     }
     std::cout << "COM Initialized!\n";
 
-    RunSession(); // All ComPtrs are created and destroyed cleanly inside here!
+    DWORD taskIndex = 0;
+    HANDLE hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    if (hTask == nullptr) {
+        std::cout << "Warning: Could not set Pro Audio priority.\n";
+    }
 
+    RunSession(); // All ComPtrs are created and destroyed cleanly inside here!
+    if (hTask != nullptr) {
+        AvRevertMmThreadCharacteristics(hTask);
+    }
     CoUninitialize();
     m_isRunning = false;
 }
@@ -216,6 +226,19 @@ void AudioBridge::RunSession() {
     }
 
 
+    HANDLE hTimer = CreateWaitableTimerExW(
+        nullptr,                               // Default security
+        nullptr,                               // Unnamed timer
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, // Accurate sub-ms / 1-2ms wakeups
+        TIMER_ALL_ACCESS                       // Permission to set & wait on it
+    );
+    if (hTimer == nullptr) {
+        std::cout << "Failed to create high-res timer! Falling back to Sleep(1).\n";
+    }
+
+    LARGE_INTEGER waitTime;
+    waitTime.QuadPart = -20000LL; // 2ms relative wait (10,000 ticks per ms)
+
 
 
     // Active Capture Process Begins Here//
@@ -230,7 +253,13 @@ void AudioBridge::RunSession() {
 
     while (m_isRunning) {
 
-        Sleep(1);
+        if (hTimer != nullptr) {
+            SetWaitableTimer(hTimer, &waitTime, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(hTimer, INFINITE);
+        }
+        else {
+            Sleep(1); // Safe fallback if timer creation failed
+        }
 
 
         hr = pCaptureClient->GetNextPacketSize(&packetLength);
@@ -270,7 +299,9 @@ void AudioBridge::RunSession() {
         }
     }
 
-
+    if (hTimer != nullptr) {
+        CloseHandle(hTimer);
+    }
 
     // Stops the engine
     hr = DeviceA_AudioClient->Stop();
