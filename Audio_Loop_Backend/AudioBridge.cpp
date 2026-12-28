@@ -4,7 +4,11 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <algorithm>
 #include <avrt.h>
+#include <tlhelp32.h>
+#include <vector>
+#include <audioclientactivationparams.h>
 #pragma comment(lib, "avrt.lib")
+#pragma comment(lib, "mmdevapi.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -35,13 +39,86 @@ public:
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 };
+class ProcessLoopbackHandler
+    : public IActivateAudioInterfaceCompletionHandler
+    , public IAgileObject {
+public:
+    HANDLE m_completedEvent = nullptr;
+    HRESULT m_activateResult = E_FAIL;
+    ComPtr<IAudioClient> m_audioClient;
+
+    ProcessLoopbackHandler() {
+        m_completedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+
+    ~ProcessLoopbackHandler() {
+        if (m_completedEvent != nullptr) {
+            CloseHandle(m_completedEvent);
+        }
+    }
+
+    // Real COM reference counting so Windows' background thread and our thread
+    // can safely share ownership until both are done
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ++m_refCount;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG count = --m_refCount;
+        if (count == 0) {
+            delete this;
+        }
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, VOID** ppvInterface) override {
+        if (ppvInterface == nullptr) {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+            *ppvInterface = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IAgileObject)) {
+            *ppvInterface = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvInterface = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    // Windows calls this on a background thread the instant Process Loopback is ready
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* activateOperation) override {
+        HRESULT hrActivateResult = E_FAIL;
+        ComPtr<IUnknown> pActivatedInterface;
+        HRESULT hr = activateOperation->GetActivateResult(&hrActivateResult, &pActivatedInterface);
+
+        if (SUCCEEDED(hr) && SUCCEEDED(hrActivateResult) && pActivatedInterface != nullptr) {
+            m_activateResult = pActivatedInterface.As(&m_audioClient);
+        }
+        else {
+            m_activateResult = FAILED(hr) ? hr : hrActivateResult;
+        }
+
+        if (m_completedEvent != nullptr) {
+            SetEvent(m_completedEvent); // Flip the green light for RunSession()
+        }
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> m_refCount{ 1 };
+};
+
 AudioBridge::~AudioBridge() {
 	Stop();
 }
 bool AudioBridge::IsRunning() const {
 	return m_isRunning;
 }
-bool AudioBridge::Start(const std::wstring& targetDeviceName) {
+bool AudioBridge::Start(const std::wstring& targetDeviceName, CaptureMode mode, const std::wstring& targetProcessName) {
 	if (m_isRunning) {
 		std::cout << "AudioBridge is already running!\n";
 		return false;
@@ -49,6 +126,8 @@ bool AudioBridge::Start(const std::wstring& targetDeviceName) {
 	if (m_workerThread.joinable()) {
 		m_workerThread.join();
 	}
+    m_captureMode = mode;
+    m_targetProcessName = targetProcessName;
 	m_targetDeviceName = targetDeviceName;
 	m_isRunning = true;
 	// Start the background thread
@@ -61,6 +140,8 @@ void AudioBridge::Stop() {
         m_workerThread.join();
     }
 }
+
+
 ComPtr <IMMDevice> AudioBridge::FindRenderDeviceByName(IMMDeviceEnumerator* pEnumerator, const std::wstring& targetName) {
 
 
@@ -113,6 +194,57 @@ ComPtr <IMMDevice> AudioBridge::FindRenderDeviceByName(IMMDeviceEnumerator* pEnu
     }
     return nullptr;
 }
+
+DWORD AudioBridge::FindProcessIdByName(const std::wstring& processName) {
+    // Pass 1 (struct ProcessInfo, matches vector, snapshot, do-while loop, CloseHandle)
+    struct ProcessInfo {
+        DWORD pid;
+        DWORD parentPid;
+    };
+
+    std::vector<ProcessInfo> matches;
+
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnapshot == INVALID_HANDLE_VALUE) {
+        return 0; // Failed to read running processes
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(PROCESSENTRY32W);
+
+    if (Process32FirstW(hSnapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, processName.c_str()) == 0) {
+                matches.push_back({ entry.th32ProcessID, entry.th32ParentProcessID });
+            }
+        } while (Process32NextW(hSnapshot, &entry));
+    }
+
+    CloseHandle(hSnapshot); // Done with Windows' snapshot—free the handle immediately
+
+    if (matches.empty()) {
+        return 0; // Target app is not currently running
+    }
+
+    // Pass 2 (if matches.empty(), nested range-for loop to find the root PID)
+    for (const auto& candidate : matches) {
+        bool parentIsInMatches = false;
+
+        for (const auto& other : matches) {
+            if (candidate.parentPid == other.pid) {
+                parentIsInMatches = true;
+                break; // Found its parent inside our list, so candidate is a child
+            }
+        }
+
+        if (!parentIsInMatches) {
+            return candidate.pid; // No parent in our list -> this is the root!
+        }
+    }
+
+    return matches[0].pid; // Safety fallback if Windows had an unusual parent chain
+}
+
 void AudioBridge::AudioLoop() { //Guarantees CoUninitialize() and m_isRunning = false always run even if an error happens halfway through://
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
@@ -149,43 +281,111 @@ void AudioBridge::AudioLoop() { //Guarantees CoUninitialize() and m_isRunning = 
 }
 
 void AudioBridge::RunSession() {
-
-    ComPtr <IMMDeviceEnumerator> pEnumerator;
-    ComPtr <IMMDevice> DeviceA_Capture;
-    ComPtr <IAudioClient> DeviceA_AudioClient;
+    ComPtr<IMMDeviceEnumerator> pEnumerator;
+    ComPtr<IMMDevice> DeviceA_Capture;
+    ComPtr<IAudioClient> DeviceA_AudioClient;
     WAVEFORMATEX* Audio_Format = nullptr;
-    ComPtr <IAudioCaptureClient> pCaptureClient;
+    ComPtr<IAudioCaptureClient> pCaptureClient;
 
     const CLSID CLSID_MMDeviceEnumerator = __uuidof(MMDeviceEnumerator);
 
+    // Needed by BOTH modes (to find Device B and listen for device changes)
     HRESULT hr = CoCreateInstance(
         CLSID_MMDeviceEnumerator, NULL,
         CLSCTX_ALL,
         IID_PPV_ARGS(&pEnumerator));
     if (FAILED(hr)) {
         std::cout << "Failed to Create Instance!\n";
-        CoTaskMemFree(Audio_Format);
         return;
     }
 
-    hr = pEnumerator->GetDefaultAudioEndpoint(
-        eRender, eConsole, &DeviceA_Capture);
-    if (FAILED(hr)) {
-        std::cout << "Failed to get default device!\n";
-        CoTaskMemFree(Audio_Format);
-        return;
+    if (m_captureMode == CaptureMode::SingleApp) {
+        // --- SINGLE-APP MODE (Process Loopback) ---
+        DWORD targetPid = FindProcessIdByName(m_targetProcessName);
+        if (targetPid == 0) {
+            std::wcout << L"Waiting for " << m_targetProcessName << L" to launch...\n";
+            return;
+        }
+        std::wcout << L"Targeting " << m_targetProcessName << L" (Root PID: " << targetPid << L")\n";
+
+        // Pack the target PID into Windows' Process Loopback parameter struct
+        AUDIOCLIENT_ACTIVATION_PARAMS activationParams = {};
+        activationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+        activationParams.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+        activationParams.ProcessLoopbackParams.TargetProcessId = targetPid;
+
+        // Wrap it in a PROPVARIANT blob (DO NOT call PropVariantClear on this—it points to stack memory!)
+        PROPVARIANT activateParams = {};
+        activateParams.vt = VT_BLOB;
+        activateParams.blob.cbSize = sizeof(activationParams);
+        activateParams.blob.pBlobData = reinterpret_cast<BYTE*>(&activationParams);
+
+        // Create async completion handler
+        ComPtr<ProcessLoopbackHandler> handler;
+        handler.Attach(new ProcessLoopbackHandler());
+        if (handler->m_completedEvent == nullptr) {
+            std::cout << "Failed to create activation event!\n";
+            return;
+        }
+
+        // Request the Process Loopback IAudioClient asynchronously
+        ComPtr<IActivateAudioInterfaceAsyncOperation> asyncOp;
+        hr = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            __uuidof(IAudioClient),
+            &activateParams,
+            handler.Get(),
+            &asyncOp
+        );
+        if (FAILED(hr)) {
+            std::cout << "ActivateAudioInterfaceAsync failed!\n";
+            return;
+        }
+
+        // Wait up to 5 seconds for Windows to flip our green-light event
+        DWORD waitResult = WaitForSingleObject(handler->m_completedEvent, 5000);
+        if (waitResult != WAIT_OBJECT_0 || FAILED(handler->m_activateResult) || handler->m_audioClient == nullptr) {
+            std::cout << "Process loopback activation failed or timed out!\n";
+            return;
+        }
+
+        DeviceA_AudioClient = handler->m_audioClient;
+
+        // Manually allocate a standard 48kHz 32-bit float stereo format using CoTaskMemAlloc
+        // (Process Loopback does not support GetMixFormat)
+        Audio_Format = static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(sizeof(WAVEFORMATEX)));
+        if (Audio_Format == nullptr) {
+            std::cout << "Failed to allocate audio format!\n";
+            return;
+        }
+        ZeroMemory(Audio_Format, sizeof(WAVEFORMATEX));
+        Audio_Format->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        Audio_Format->nChannels = 2;
+        Audio_Format->nSamplesPerSec = 48000;
+        Audio_Format->wBitsPerSample = 32;
+        Audio_Format->nBlockAlign = (Audio_Format->nChannels * Audio_Format->wBitsPerSample) / 8;
+        Audio_Format->nAvgBytesPerSec = Audio_Format->nSamplesPerSec * Audio_Format->nBlockAlign;
+        Audio_Format->cbSize = 0;
     }
-    hr = DeviceA_Capture->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, &DeviceA_AudioClient);
-    if (FAILED(hr)) {
-        std::cout << "Failed to activate audio client!\n";
-        CoTaskMemFree(Audio_Format);
-        return;
-    }
-    hr = DeviceA_AudioClient->GetMixFormat(&Audio_Format);
-    if (FAILED(hr)) {
-        std::cout << "Failed to obtain audio format!\n";
-		CoTaskMemFree(Audio_Format);
-        return;
+    else {
+        // --- SYSTEM-WIDE MODE ---
+        hr = pEnumerator->GetDefaultAudioEndpoint(
+            eRender, eConsole, &DeviceA_Capture);
+        if (FAILED(hr)) {
+            std::cout << "Failed to get default device!\n";
+            return;
+        }
+        hr = DeviceA_Capture->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, &DeviceA_AudioClient);
+        if (FAILED(hr)) {
+            std::cout << "Failed to activate audio client!\n";
+            return;
+        }
+        hr = DeviceA_AudioClient->GetMixFormat(&Audio_Format);
+        if (FAILED(hr)) {
+            std::cout << "Failed to obtain audio format!\n";
+            CoTaskMemFree(Audio_Format);
+            return;
+        }
     }
     hr = DeviceA_AudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, Audio_Format, NULL);
     if (FAILED(hr)) {
