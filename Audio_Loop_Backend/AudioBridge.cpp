@@ -286,6 +286,7 @@ void AudioBridge::RunSession() {
     ComPtr<IAudioClient> DeviceA_AudioClient;
     WAVEFORMATEX* Audio_Format = nullptr;
     ComPtr<IAudioCaptureClient> pCaptureClient;
+    DWORD targetPid = 0;
 
     const CLSID CLSID_MMDeviceEnumerator = __uuidof(MMDeviceEnumerator);
 
@@ -301,7 +302,7 @@ void AudioBridge::RunSession() {
 
     if (m_captureMode == CaptureMode::SingleApp) {
         // --- SINGLE-APP MODE (Process Loopback) ---
-        DWORD targetPid = FindProcessIdByName(m_targetProcessName);
+        targetPid = FindProcessIdByName(m_targetProcessName);
         if (targetPid == 0) {
             std::wcout << L"Waiting for " << m_targetProcessName << L" to launch...\n";
             return;
@@ -478,6 +479,12 @@ void AudioBridge::RunSession() {
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, // Accurate sub-ms / 1-2ms wakeups
         TIMER_ALL_ACCESS                       // Permission to set & wait on it
     );
+
+    HANDLE hTargetProcess = nullptr;
+    if (m_captureMode == CaptureMode::SingleApp && targetPid != 0) {
+        hTargetProcess = OpenProcess(SYNCHRONIZE, FALSE, targetPid);
+    }
+
     if (hTimer == nullptr) {
         std::cout << "Failed to create high-res timer! Falling back to Sleep(1).\n";
     }
@@ -508,6 +515,10 @@ void AudioBridge::RunSession() {
             Sleep(1); // Safe fallback if timer creation failed
         }
 
+        if (hTargetProcess != nullptr && WaitForSingleObject(hTargetProcess, 0) == WAIT_OBJECT_0) {
+            std::wcout << m_targetProcessName << L" closed. Waiting for relaunch...\n";
+            break;
+        }
 
         hr = pCaptureClient->GetNextPacketSize(&packetLength);
 
@@ -582,6 +593,9 @@ void AudioBridge::RunSession() {
 
     if (hTimer != nullptr) {
         CloseHandle(hTimer);
+    }
+    if (hTargetProcess != nullptr) {
+        CloseHandle(hTargetProcess);
     }
     pEnumerator->UnregisterEndpointNotificationCallback(&deviceListener);
 
